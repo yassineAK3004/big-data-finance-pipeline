@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Apache Oozie Workflow — Financial Data Pipeline
+  Équivalent du DAG Airflow pour comparaison
+  Exécution : collecte → validation → Hive → Spark
+-->
+<workflow-app name="financial-data-pipeline" xmlns="uri:oozie:workflow:1.0">
+
+  <global>
+    <configuration>
+      <property>
+        <name>mapreduce.job.queuename</name>
+        <value>default</value>
+      </property>
+    </configuration>
+  </global>
+
+  <start to="fetch-financial-data"/>
+
+  <!-- ─── Étape 1 : Collecte des données financières ─── -->
+  <action name="fetch-financial-data">
+    <shell xmlns="uri:oozie:shell-action:1.0">
+      <job-tracker>${jobTracker}</job-tracker>
+      <name-node>${nameNode}</name-node>
+      <exec>python3</exec>
+      <argument>/opt/scripts/fetch_data.py</argument>
+      <argument>--date</argument>
+      <argument>${wf:actionData('fetch-financial-data')['execution_date']}</argument>
+      <argument>--output</argument>
+      <argument>/tmp/stock_data</argument>
+      <file>/opt/scripts/fetch_data.py#fetch_data.py</file>
+      <capture-output/>
+    </shell>
+    <ok to="validate-data"/>
+    <error to="notify-failure"/>
+  </action>
+
+  <!-- ─── Étape 2 : Validation des données ─── -->
+  <action name="validate-data">
+    <shell xmlns="uri:oozie:shell-action:1.0">
+      <job-tracker>${jobTracker}</job-tracker>
+      <name-node>${nameNode}</name-node>
+      <exec>python3</exec>
+      <argument>/opt/scripts/validate_data.py</argument>
+      <argument>--file</argument>
+      <argument>/tmp/stock_data/stock_${coord:formatTime(coord:nominalTime(), 'yyyy-MM-dd')}.csv</argument>
+      <file>/opt/scripts/validate_data.py#validate_data.py</file>
+      <capture-output/>
+    </shell>
+    <ok to="create-hive-partitions"/>
+    <error to="notify-failure"/>
+  </action>
+
+  <!-- ─── Étape 3 : Création des partitions Hive ─── -->
+  <action name="create-hive-partitions">
+    <hive2 xmlns="uri:oozie:hive2-action:1.0">
+      <job-tracker>${jobTracker}</job-tracker>
+      <name-node>${nameNode}</name-node>
+      <jdbc-url>jdbc:hive2://hive-server:10000/financial_db</jdbc-url>
+      <script>/opt/hive_scripts/create_tables.hql</script>
+      <param>execution_date=${coord:formatTime(coord:nominalTime(), 'yyyy-MM-dd')}</param>
+    </hive2>
+    <ok to="load-to-hive"/>
+    <error to="notify-failure"/>
+  </action>
+
+  <!-- ─── Étape 4 : Chargement dans Hive ─── -->
+  <action name="load-to-hive">
+    <hive2 xmlns="uri:oozie:hive2-action:1.0">
+      <job-tracker>${jobTracker}</job-tracker>
+      <name-node>${nameNode}</name-node>
+      <jdbc-url>jdbc:hive2://hive-server:10000/financial_db</jdbc-url>
+      <query><![CDATA[
+        SET hive.exec.dynamic.partition=true;
+        SET hive.exec.dynamic.partition.mode=nonstrict;
+        
+        LOAD DATA LOCAL INPATH '/tmp/stock_data/stock_${coord:formatTime(coord:nominalTime(), 'yyyy-MM-dd')}.csv'
+        INTO TABLE financial_db.stock_prices
+        PARTITION (ingestion_date='${coord:formatTime(coord:nominalTime(), 'yyyy-MM-dd')}');
+      ]]></query>
+    </hive2>
+    <ok to="compute-indicators-spark"/>
+    <error to="notify-failure"/>
+  </action>
+
+  <!-- ─── Étape 5 : Calcul des indicateurs avec Spark ─── -->
+  <action name="compute-indicators-spark">
+    <spark xmlns="uri:oozie:spark-action:1.0">
+      <job-tracker>${jobTracker}</job-tracker>
+      <name-node>${nameNode}</name-node>
+      <prepare>
+        <delete path="${nameNode}/user/hive/warehouse/financial_db.db/stock_indicators_staging"/>
+      </prepare>
+      <master>spark://spark-master:7077</master>
+      <name>FinancialIndicators</name>
+      <class>org.apache.spark.deploy.SparkSubmit</class>
+      <jar>/opt/spark_jobs/compute_indicators.py</jar>
+      <arg>--date</arg>
+      <arg>${coord:formatTime(coord:nominalTime(), 'yyyy-MM-dd')}</arg>
+      <configuration>
+        <property>
+          <name>spark.executor.memory</name>
+          <value>2g</value>
+        </property>
+        <property>
+          <name>spark.driver.memory</name>
+          <value>1g</value>
+        </property>
+        <property>
+          <name>spark.sql.hive.convertMetastoreParquet</name>
+          <value>false</value>
+        </property>
+      </configuration>
+    </spark>
+    <ok to="pipeline-success"/>
+    <error to="notify-failure"/>
+  </action>
+
+  <!-- ─── Nœuds terminaux ─── -->
+  <action name="notify-failure">
+    <email xmlns="uri:oozie:email-action:0.2">
+      <to>admin@bigdata-project.com</to>
+      <subject>ÉCHEC Pipeline Financier — ${wf:name()}</subject>
+      <body>
+        Le pipeline ${wf:name()} a échoué à l'étape : ${wf:lastErrorNode()}.
+        Message d'erreur : ${wf:errorMessage(wf:lastErrorNode())}
+        Date d'exécution : ${coord:nominalTime()}
+      </body>
+    </email>
+    <ok to="fail"/>
+    <error to="fail"/>
+  </action>
+
+  <kill name="fail">
+    <message>Pipeline échoué : [${wf:errorCode('fetch-financial-data')}] ${wf:errorMessage('fetch-financial-data')}</message>
+  </kill>
+
+  <end name="pipeline-success"/>
+
+</workflow-app>
+

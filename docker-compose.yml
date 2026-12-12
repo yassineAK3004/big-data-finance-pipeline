@@ -1,0 +1,385 @@
+# ══════════════════════════════════════════════════════════════════════
+#  Réseau partagé — tous les services se voient par leur nom de service
+# ══════════════════════════════════════════════════════════════════════
+networks:
+  bigdata-net:
+    driver: bridge
+
+# ══════════════════════════════════════════════════════════════════════
+#  Bloc Airflow commun
+#  - Image custom (Java 17 + PySpark 3.5.0 inclus)
+#  - Configs Hive/Hadoop montées pour que PySpark (driver) trouve le Metastore
+# ══════════════════════════════════════════════════════════════════════
+x-airflow-common: &airflow-common
+  build:
+    context: ./airflow
+    dockerfile: Dockerfile
+  environment: &airflow-common-env
+    # ── Airflow core ──────────────────────────────────────────────────
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: 'UKMx8LZj90AHMhfbk3eomeSLJVOsrEBiXd4mLH_FZKQ='
+    AIRFLOW__WEBSERVER__SECRET_KEY: 'bigdata-finance-airflow-secret-key'
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session'
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+    # ── Connexion Spark automatique (évite la config manuelle dans UI) ─
+    AIRFLOW_CONN_SPARK_DEFAULT: '{"conn_type": "spark", "host": "spark://spark-master", "port": 7077}'
+    # ── Java / PySpark ────────────────────────────────────────────────
+    JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+    PYSPARK_PYTHON: python3
+    PYSPARK_DRIVER_PYTHON: python3
+    # Point PySpark vers le cluster Spark (Airflow = driver, cluster = workers)
+    SPARK_MASTER_URL: spark://spark-master:7077
+    # Hive Metastore (pour les tâches PythonOperator + PySpark)
+    HIVE_HOST: hive-server
+    HIVE_PORT: "10000"
+    HIVE_DB: financial_db
+    # Hadoop conf dir (pour HDFS depuis PySpark driver dans Airflow)
+    HADOOP_CONF_DIR: /opt/airflow/hadoop_conf
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    - ./spark_jobs:/opt/spark_jobs
+    # Configs Hadoop/Hive accessibles par le driver PySpark d'Airflow
+    - ./config/hive-site.xml:/opt/airflow/hadoop_conf/hive-site.xml:ro
+    - ./config/core-site.xml:/opt/airflow/hadoop_conf/core-site.xml:ro
+  networks:
+    - bigdata-net
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on: &airflow-common-depends-on
+    postgres:
+      condition: service_healthy
+
+# ══════════════════════════════════════════════════════════════════════
+services:
+
+  # ──────────────────────────────────────────────────────────────────
+  #  POSTGRES — Métadonnées Airflow
+  # ──────────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:13
+    container_name: bgd-postgres
+    networks:
+      - bigdata-net
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-db-volume:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: always
+
+  # ──────────────────────────────────────────────────────────────────
+  #  HADOOP — NameNode (HDFS)
+  # ──────────────────────────────────────────────────────────────────
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: bgd-namenode
+    networks:
+      - bigdata-net
+    restart: always
+    ports:
+      - "9870:9870"   # HDFS Web UI
+      - "9000:9000"   # HDFS RPC
+    volumes:
+      - hadoop_namenode:/hadoop/dfs/name
+    environment:
+      - CLUSTER_NAME=bigdata-cluster
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      - HDFS_CONF_dfs_webhdfs_enabled=true
+      - HDFS_CONF_dfs_permissions_enabled=false
+      - HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check=false
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9870"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ──────────────────────────────────────────────────────────────────
+  #  HADOOP — DataNode
+  # ──────────────────────────────────────────────────────────────────
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: bgd-datanode
+    networks:
+      - bigdata-net
+    restart: always
+    ports:
+      - "9864:9864"
+    volumes:
+      - hadoop_datanode:/hadoop/dfs/data
+    environment:
+      - SERVICE_PRECONDITION=namenode:9870
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      - HDFS_CONF_dfs_permissions_enabled=false
+    depends_on:
+      namenode:
+        condition: service_healthy
+
+  # ──────────────────────────────────────────────────────────────────
+  #  HIVE — PostgreSQL pour le Metastore
+  # ──────────────────────────────────────────────────────────────────
+  hive-metastore-postgresql:
+    image: bde2020/hive-metastore-postgresql:2.3.0
+    container_name: bgd-hive-postgres
+    networks:
+      - bigdata-net
+    volumes:
+      - hive-metastore-postgresql:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hive || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: always
+
+  # ──────────────────────────────────────────────────────────────────
+  #  HIVE — Metastore (thrift://hive-metastore:9083)
+  # ──────────────────────────────────────────────────────────────────
+  hive-metastore:
+    image: bde2020/hive:2.3.2-postgresql-metastore
+    container_name: bgd-hive-metastore
+    networks:
+      - bigdata-net
+    restart: always
+    command: /opt/hive/bin/hive --service metastore
+    environment:
+      SERVICE_PRECONDITION: "namenode:9870 datanode:9864 hive-metastore-postgresql:5432"
+      # ── HDFS ──
+      CORE_CONF_fs_defaultFS: "hdfs://namenode:9000"
+      HDFS_CONF_dfs_permissions_enabled: "false"
+      # ── Metastore DB ──
+      HIVE_SITE_CONF_javax_jdo_option_ConnectionURL: "jdbc:postgresql://hive-metastore-postgresql/metastore"
+      HIVE_SITE_CONF_javax_jdo_option_ConnectionDriverName: "org.postgresql.Driver"
+      HIVE_SITE_CONF_javax_jdo_option_ConnectionUserName: "hive"
+      HIVE_SITE_CONF_javax_jdo_option_ConnectionPassword: "hive"
+      # ── Warehouse sur HDFS ──
+      HIVE_SITE_CONF_hive_metastore_warehouse_dir: "hdfs://namenode:9000/user/hive/warehouse"
+      # ── Partitions dynamiques ──
+      HIVE_SITE_CONF_hive_exec_dynamic_partition: "true"
+      HIVE_SITE_CONF_hive_exec_dynamic_partition_mode: "nonstrict"
+    ports:
+      - "9083:9083"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 9083 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    depends_on:
+      namenode:
+        condition: service_healthy
+      hive-metastore-postgresql:
+        condition: service_healthy
+
+  # ──────────────────────────────────────────────────────────────────
+  #  HIVE — HiveServer2 (jdbc:hive2://hive-server:10000)
+  # ──────────────────────────────────────────────────────────────────
+  hive-server:
+    image: bde2020/hive:2.3.2-postgresql-metastore
+    container_name: bgd-hive-server
+    networks:
+      - bigdata-net
+    restart: always
+    environment:
+      SERVICE_PRECONDITION: "hive-metastore:9083"
+      CORE_CONF_fs_defaultFS: "hdfs://namenode:9000"
+      HDFS_CONF_dfs_permissions_enabled: "false"
+      HIVE_SITE_CONF_javax_jdo_option_ConnectionURL: "jdbc:postgresql://hive-metastore-postgresql/metastore"
+      HIVE_SITE_CONF_javax_jdo_option_ConnectionDriverName: "org.postgresql.Driver"
+      HIVE_SITE_CONF_javax_jdo_option_ConnectionUserName: "hive"
+      HIVE_SITE_CONF_javax_jdo_option_ConnectionPassword: "hive"
+      HIVE_SITE_CONF_hive_metastore_uris: "thrift://hive-metastore:9083"
+      HIVE_SITE_CONF_hive_metastore_warehouse_dir: "hdfs://namenode:9000/user/hive/warehouse"
+      HIVE_SITE_CONF_hive_exec_dynamic_partition: "true"
+      HIVE_SITE_CONF_hive_exec_dynamic_partition_mode: "nonstrict"
+      HIVE_SITE_CONF_hive_server2_thrift_port: "10000"
+      HIVE_SITE_CONF_hive_server2_thrift_bind_host: "0.0.0.0"
+    ports:
+      - "10000:10000"   # HiveServer2 Thrift
+      - "10002:10002"   # HiveServer2 Web UI
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 10000 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+    depends_on:
+      hive-metastore:
+        condition: service_healthy
+
+  # ──────────────────────────────────────────────────────────────────
+  #  SPARK — Master (image officielle apache/spark:3.5.0)
+  #  Configs : hive-site.xml + core-site.xml + spark-defaults.conf
+  #  montés dans /opt/spark/conf/ (détection automatique)
+  # ──────────────────────────────────────────────────────────────────
+  spark-master:
+    image: apache/spark:3.5.0
+    container_name: bgd-spark-master
+    hostname: spark-master
+    networks:
+      - bigdata-net
+    restart: always
+    command: >
+      /opt/spark/bin/spark-class
+      org.apache.spark.deploy.master.Master
+      --host spark-master
+      --port 7077
+      --webui-port 8080
+    environment:
+      - SPARK_NO_DAEMONIZE=true
+      - HADOOP_CONF_DIR=/opt/spark/conf
+      - HIVE_CONF_DIR=/opt/spark/conf
+    ports:
+      - "7077:7077"     # Spark RPC (spark-submit)
+      - "8081:8080"     # Spark Master Web UI
+      - "6066:6066"     # Spark REST API
+    volumes:
+      - ./spark_jobs:/opt/spark_jobs
+      # ✅ Configs montées directement dans /opt/spark/conf/
+      - ./config/hive-site.xml:/opt/spark/conf/hive-site.xml:ro
+      - ./config/core-site.xml:/opt/spark/conf/core-site.xml:ro
+      - ./config/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      hive-metastore:
+        condition: service_healthy
+
+  # ──────────────────────────────────────────────────────────────────
+  #  SPARK — Worker (image officielle apache/spark:3.5.0)
+  # ──────────────────────────────────────────────────────────────────
+  spark-worker:
+    image: apache/spark:3.5.0
+    container_name: bgd-spark-worker
+    hostname: spark-worker
+    networks:
+      - bigdata-net
+    restart: always
+    command: >
+      /opt/spark/bin/spark-class
+      org.apache.spark.deploy.worker.Worker
+      spark://spark-master:7077
+      --webui-port 8081
+    environment:
+      - SPARK_NO_DAEMONIZE=true
+      - SPARK_WORKER_MEMORY=2G
+      - SPARK_WORKER_CORES=2
+      - HADOOP_CONF_DIR=/opt/spark/conf
+      - HIVE_CONF_DIR=/opt/spark/conf
+    volumes:
+      - ./spark_jobs:/opt/spark_jobs
+      # ✅ Mêmes configs que le master
+      - ./config/hive-site.xml:/opt/spark/conf/hive-site.xml:ro
+      - ./config/core-site.xml:/opt/spark/conf/core-site.xml:ro
+      - ./config/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+    depends_on:
+      spark-master:
+        condition: service_healthy
+
+  # ──────────────────────────────────────────────────────────────────
+  #  AIRFLOW — Init (migration DB + création user admin)
+  # ──────────────────────────────────────────────────────────────────
+  airflow-init:
+    <<: *airflow-common
+    container_name: bgd-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -p /sources/logs /sources/dags /sources/plugins
+        chown -R "${AIRFLOW_UID:-50000}:0" /sources/{logs,dags,plugins}
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin
+    user: "0:0"
+    volumes:
+      - .:/sources
+
+  # ──────────────────────────────────────────────────────────────────
+  #  AIRFLOW — Webserver
+  # ──────────────────────────────────────────────────────────────────
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: bgd-airflow-webserver
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ──────────────────────────────────────────────────────────────────
+  #  AIRFLOW — Scheduler
+  # ──────────────────────────────────────────────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: bgd-airflow-scheduler
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ──────────────────────────────────────────────────────────────────
+  #  STREAMLIT — Dashboard de visualisation
+  # ──────────────────────────────────────────────────────────────────
+  streamlit:
+    build:
+      context: ./streamlit_app
+      dockerfile: Dockerfile
+    container_name: bgd-streamlit
+    networks:
+      - bigdata-net
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./streamlit_app:/app
+    environment:
+      - HIVE_HOST=hive-server
+      - HIVE_PORT=10000
+      - SPARK_MASTER=spark://spark-master:7077
+    restart: always
+    depends_on:
+      - hive-server
+
+# ══════════════════════════════════════════════════════════════════════
+volumes:
+  postgres-db-volume:
+  hadoop_namenode:
+  hadoop_datanode:
+  hive-metastore-postgresql:

@@ -1,0 +1,13 @@
+streamlit==1.32.0
+plotly==5.20.0
+pandas==2.2.0
+numpy==1.26.4
+pyarrow==15.0.2
+yfinance>=0.2.58
+pyspark==3.5.0
+pyhive==0.7.0
+thrift==0.16.0
+thrift-sasl==0.4.3
+requests==2.31.0
+python-dotenv==1.0.1
+

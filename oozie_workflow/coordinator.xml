@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Apache Oozie Coordinator — Exécution planifiée du workflow financier
+  Planification : Lundi–Vendredi à 06h00 UTC (équivalent du schedule Airflow)
+-->
+<coordinator-app
+    name="financial-coordinator"
+    frequency="${coord:days(1)}"
+    start="2024-01-01T06:00Z"
+    end="2026-12-31T06:00Z"
+    timezone="UTC"
+    xmlns="uri:oozie:coordinator:0.4">
+
+  <controls>
+    <concurrency>1</concurrency>
+    <execution>FIFO</execution>
+    <throttle>2</throttle>
+    <timeout>120</timeout>
+  </controls>
+
+  <action>
+    <workflow>
+      <app-path>${nameNode}/user/${user.name}/financial-pipeline</app-path>
+      <configuration>
+        <property>
+          <name>jobTracker</name>
+          <value>${jobTracker}</value>
+        </property>
+        <property>
+          <name>nameNode</name>
+          <value>${nameNode}</value>
+        </property>
+        <property>
+          <name>execution_date</name>
+          <value>${coord:formatTime(coord:nominalTime(), 'yyyy-MM-dd')}</value>
+        </property>
+      </configuration>
+    </workflow>
+  </action>
+
+</coordinator-app>
+

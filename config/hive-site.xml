@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?xml-stylesheet type="text/xsl" href="configuration.xsl"?>
+<!--
+  hive-site.xml — Configuration du Metastore Hive
+  Monté dans : /opt/bitnami/spark/conf/ (Spark)
+               /opt/airflow/conf/        (Airflow/PySpark driver)
+-->
+<configuration>
+
+  <!-- Adresse du Hive Metastore Thrift -->
+  <property>
+    <name>hive.metastore.uris</name>
+    <value>thrift://hive-metastore:9083</value>
+    <description>URI du Metastore Hive (protocole Thrift)</description>
+  </property>
+
+  <!-- Répertoire warehouse sur HDFS -->
+  <property>
+    <name>hive.metastore.warehouse.dir</name>
+    <value>hdfs://namenode:9000/user/hive/warehouse</value>
+  </property>
+
+  <!-- Désactiver la vérification du schéma (compatible bde2020/hive) -->
+  <property>
+    <name>hive.metastore.schema.verification</name>
+    <value>false</value>
+  </property>
+
+  <!-- Partitions dynamiques -->
+  <property>
+    <name>hive.exec.dynamic.partition</name>
+    <value>true</value>
+  </property>
+  <property>
+    <name>hive.exec.dynamic.partition.mode</name>
+    <value>nonstrict</value>
+  </property>
+
+  <!-- Format de stockage par défaut -->
+  <property>
+    <name>hive.default.fileformat</name>
+    <value>parquet</value>
+  </property>
+
+  <!-- Compression Parquet -->
+  <property>
+    <name>parquet.compression</name>
+    <value>SNAPPY</value>
+  </property>
+
+  <!-- Autoriser les overwrite -->
+  <property>
+    <name>hive.insert.into.multilevel.dirs</name>
+    <value>true</value>
+  </property>
+
+</configuration>
+
