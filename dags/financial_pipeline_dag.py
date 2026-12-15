@@ -2,11 +2,6 @@
 DAG Airflow — Pipeline de données financières
 yfinance → validation → Hive → Spark SQL (indicateurs)
 
-Corrections v2 :
-- SparkSubmitOperator (remplace BashOperator spark-submit)
-- Connexion Spark configurée via Airflow Connection 'spark_default'
-- PythonOperator + PySpark driver (Airflow a Java 17 dans son image custom)
-- Healthchecks et retry robustes
 """
 
 from __future__ import annotations
